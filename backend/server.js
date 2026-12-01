@@ -3,27 +3,14 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const ExcelJS = require('exceljs');
-const fs = require('fs');
-const path = require('path');
 const db = require('./db');
+const sheets = require('./sheets');
 
 const app = express();
 app.use(cors({ origin: true }));
 app.use(express.json());
 const PORT = Number(process.env.PORT || 4000);
-const ARG_TZ = 'America/Argentina/Buenos_Aires';
-const excelPath = path.resolve(__dirname, process.env.EXCEL_PATH || './data/Control_de_Armado.xlsx');
-fs.mkdirSync(path.dirname(excelPath), { recursive: true });
-
-function argentinaDateKey(date = new Date()) {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: ARG_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(date);
-}
+const SHEET_URL = process.env.SHEET_URL || 'https://docs.google.com/spreadsheets/d/1f0ymP5QIl2cnY6kU2ye2qskKRVHImZTpyAv9_JUZhRU/edit';
 
 function carrierForBarcode(barcode) {
   if (/^\d{11}$/.test(barcode)) return 'Mercado Libre';
@@ -56,46 +43,75 @@ app.post('/api/login', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'Error al iniciar sesión.' }); }
 });
 
-// Regenera el libro desde MySQL: evita que dos PCs pierdan filas por escrituras simultáneas.
-let excelQueue = Promise.resolve();
-function refreshExcel() {
-  excelQueue = excelQueue.then(async () => {
-    const [rows] = await db.execute(`SELECT DATE_FORMAT(DATE_SUB(s.scanned_at, INTERVAL 3 HOUR),'%Y-%m-%d') AS day,
-      DATE_FORMAT(DATE_SUB(s.scanned_at, INTERVAL 3 HOUR),'%H:%i:%s') AS time, u.full_name AS worker,
-      s.barcode, COALESCE(s.product_name,'') AS product
-      FROM scans s JOIN users u ON u.id=s.user_id ORDER BY s.scanned_at, s.id`);
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'Control de Armado';
-    const grouped = new Map();
-    for (const r of rows) { if (!grouped.has(r.day)) grouped.set(r.day, []); grouped.get(r.day).push(r); }
-    if (!grouped.size) grouped.set(argentinaDateKey(), []);
-    for (const [day, items] of grouped) {
-      const ws = wb.addWorksheet(day);
-      ws.columns = [
-        { header: 'Hora', key: 'time', width: 14 },
-        { header: 'Trabajador', key: 'worker', width: 24 },
-        { header: 'Código de barras', key: 'barcode', width: 22 },
-        { header: 'Transportista', key: 'carrier', width: 18 },
-        { header: 'Producto', key: 'product', width: 32 }
-      ];
-      ws.getRow(1).font = { bold: true };
-      items.forEach(x => ws.addRow({ ...x, carrier: carrierForBarcode(x.barcode) }));
-      ws.views = [{ state: 'frozen', ySplit: 1 }];
-    }
-    const tmp = excelPath + '.tmp.xlsx';
-    await wb.xlsx.writeFile(tmp);
-    try { fs.renameSync(tmp, excelPath); } catch { fs.copyFileSync(tmp, excelPath); fs.unlinkSync(tmp); }
-  });
-  return excelQueue;
+// Agrega las columnas nuevas si la base todavía no las tiene. Los escaneos viejos quedan con sheet_status NULL (no se reenvían).
+async function migrate() {
+  const [cols] = await db.query("SELECT COLUMN_NAME AS name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='scans'");
+  const have = new Set(cols.map(c => c.name));
+  const wanted = {
+    branch: 'VARCHAR(80) NULL',
+    sheet_status: 'VARCHAR(12) NULL',
+    sheet_event_id: 'INT NULL',
+    sheet_state: 'VARCHAR(40) NULL'
+  };
+  for (const [name, type] of Object.entries(wanted)) {
+    if (!have.has(name)) await db.query(`ALTER TABLE scans ADD COLUMN ${name} ${type}`);
+  }
 }
+
+// Los escaneos se guardan primero en MySQL y van a la planilla de a uno. Si Google falla quedan "pending" y se reintentan.
+let sheetQueue = Promise.resolve();
+function syncScan(id) {
+  const job = sheetQueue.then(async () => {
+    const [rows] = await db.execute(`SELECT s.id, s.barcode, s.product_name, s.branch, s.sheet_status,
+      UNIX_TIMESTAMP(s.scanned_at) AS ts, u.username, u.full_name
+      FROM scans s JOIN users u ON u.id=s.user_id WHERE s.id=?`, [id]);
+    const s = rows[0];
+    if (!s || s.sheet_status !== 'pending') return null;
+    try {
+      const ev = await sheets.sendScan({
+        scanId: s.id, barcode: s.barcode, product: s.product_name || '', sede: s.branch,
+        username: s.username, worker: s.full_name, carrier: carrierForBarcode(s.barcode),
+        scannedAt: Math.round(Number(s.ts) * 1000)
+      });
+      await db.execute("UPDATE scans SET sheet_status='ok', sheet_event_id=?, sheet_state=? WHERE id=?", [ev.id, ev.estado, id]);
+      return ev;
+    } catch (e) {
+      if (e.code === 'CREDENCIAL') await db.execute("UPDATE scans SET sheet_status='rejected' WHERE id=?", [id]);
+      throw e;
+    }
+  });
+  sheetQueue = job.catch(e => console.error(`Planilla, escaneo ${id}:`, e.message));
+  return job;
+}
+
+let retrying = false;
+async function retryPending() {
+  if (retrying) return;
+  retrying = true;
+  try {
+    const [rows] = await db.query("SELECT id FROM scans WHERE sheet_status='pending' ORDER BY id LIMIT 50");
+    for (const r of rows) {
+      try { await syncScan(r.id); }
+      catch (e) { if (!['CREDENCIAL', 'SUCURSAL'].includes(e.code)) break; }
+    }
+  } catch (e) { console.error('Reintento de planilla:', e.message); }
+  finally { retrying = false; }
+}
+
+app.get('/api/branches', auth, async (_req, res) => res.json({ branches: await sheets.branches(), sheetUrl: SHEET_URL }));
 
 app.post('/api/scans', auth, async (req, res) => {
   try {
     const barcode = String(req.body.barcode || '').trim();
+    const branch = String(req.body.branch || '').trim();
     if (!barcode) return res.status(400).json({ error: 'No se recibió un código de barras.' });
+    if (!(await sheets.branches()).includes(branch)) return res.status(400).json({ error: 'Elegí la sucursal antes de escanear.' });
+    if (/^[A-Z]{1,4}\d{1,4}$/.test(barcode.toUpperCase().replace(/[^A-Z0-9]/g, ''))) {
+      return res.status(400).json({ error: 'Eso es una credencial. El operario es el usuario que inició sesión.' });
+    }
 
     const [duplicate] = await db.execute(
-      'SELECT id FROM scans WHERE barcode=? AND DATE(scanned_at)=DATE(NOW()) LIMIT 1',
+      "SELECT id FROM scans WHERE barcode=? AND DATE(scanned_at)=DATE(NOW()) AND COALESCE(sheet_status,'')<>'rejected' LIMIT 1",
       [barcode]
     );
     if (duplicate.length) {
@@ -104,17 +120,28 @@ app.post('/api/scans', auth, async (req, res) => {
 
     const [products] = await db.execute('SELECT name FROM products WHERE barcode=?', [barcode]);
     const productName = products[0]?.name || null;
-    const [result] = await db.execute('INSERT INTO scans (user_id,barcode,product_name,scanned_at) VALUES (?,?,?,NOW())', [req.user.id, barcode, productName]);
+    const [result] = await db.execute("INSERT INTO scans (user_id,barcode,product_name,scanned_at,branch,sheet_status) VALUES (?,?,?,NOW(),?,'pending')", [req.user.id, barcode, productName, branch]);
     const [saved] = await db.execute(`SELECT DATE_FORMAT(scanned_at,'%Y-%m-%d %H:%i:%s') AS scanned_at FROM scans WHERE id=?`, [result.insertId]);
-    await refreshExcel();
-    res.status(201).json({ id: result.insertId, barcode, productName, worker: req.user.name, scannedAt: saved[0].scanned_at });
+
+    // Se espera a la planilla unos segundos para mostrar su resultado; si tarda más, sigue en segundo plano.
+    let sheet = null;
+    let timer;
+    try {
+      sheet = await Promise.race([
+        syncScan(result.insertId),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 12000); })
+      ]);
+    } catch (e) {
+      if (e.code === 'CREDENCIAL') return res.status(400).json({ error: e.message });
+    } finally { clearTimeout(timer); }
+    res.status(201).json({ id: result.insertId, barcode, productName, branch, worker: req.user.name, scannedAt: saved[0].scanned_at, sheet });
   } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo guardar el escaneo.' }); }
 });
 
 app.get('/api/scans', auth, admin, async (req, res) => {
   try {
     const [rows] = await db.execute(`SELECT s.id, DATE_FORMAT(s.scanned_at,'%Y-%m-%d %H:%i:%s') AS scannedAt,
-      u.full_name AS worker, s.barcode, s.product_name AS productName
+      u.full_name AS worker, s.barcode, s.product_name AS productName, s.branch, s.sheet_status AS sheetStatus, s.sheet_state AS sheetState
       FROM scans s JOIN users u ON u.id=s.user_id ORDER BY s.scanned_at DESC LIMIT 1000`);
     res.json(rows);
   } catch (e) { res.status(500).json({ error: 'No se pudo consultar el historial.' }); }
@@ -142,11 +169,8 @@ app.post('/api/products', auth, admin, async (req, res) => {
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: 'No se pudo guardar el producto.' }); }
 });
-app.get('/api/export', auth, admin, async (_req, res) => {
-  try {
-    await refreshExcel();
-    res.download(excelPath, 'Control_de_Armado.xlsx');
-  } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo generar el Excel.' }); }
-});
-
-app.listen(PORT, '0.0.0.0', () => console.log(`Control de Armado escuchando en http://0.0.0.0:${PORT}`));
+migrate().then(() => {
+  app.listen(PORT, '0.0.0.0', () => console.log(`Control de Armado escuchando en http://0.0.0.0:${PORT}`));
+  retryPending();
+  setInterval(retryPending, 60000);
+}).catch(e => { console.error('No se pudo preparar la base:', e.message); process.exit(1); });

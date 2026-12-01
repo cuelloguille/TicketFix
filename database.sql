@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS scans (
   barcode VARCHAR(100) NOT NULL,
   product_name VARCHAR(180) NULL,
   scanned_at DATETIME NOT NULL,
+  branch VARCHAR(80) NULL,
+  sheet_status VARCHAR(12) NULL,
+  sheet_event_id INT NULL,
+  sheet_state VARCHAR(40) NULL,
   INDEX idx_scanned_at (scanned_at),
   CONSTRAINT fk_scans_user FOREIGN KEY (user_id) REFERENCES users(id)
 );
