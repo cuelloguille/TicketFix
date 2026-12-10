@@ -15,7 +15,7 @@ const SHEET_URL = process.env.SHEET_URL || 'https://docs.google.com/spreadsheets
 function carrierForBarcode(barcode) {
   if (/^\d{11}$/.test(barcode)) return 'Mercado Libre';
   if (/^\d{15}$/.test(barcode)) return 'Andreani';
-  if (/^[A-Z0-9]{18}$/i.test(barcode)) return 'Correo';
+  if (/^[A-Z0-9]{18}(?![A-Z0-9])/i.test(barcode)) return 'Correo'; // código solo o QR completo con datos del destino
   return 'Sin identificar';
 }
 

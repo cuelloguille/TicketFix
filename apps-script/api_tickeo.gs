@@ -96,15 +96,25 @@ function apiScan_(d) {
   }
 }
 
-/** Reglas de la planilla más el transportista que detecta la app. */
+/**
+ * Etiqueta de transportista: Andreani (15 dígitos) o Correo (código de 18 letras y números, solo o al principio
+ * del QR completo, que sigue con los datos del destino). Devuelve null si no es una etiqueta.
+ */
+function apiTransportista_(texto) {
+  const t = String(texto == null ? '' : texto).trim();
+  if (/^\d{15}$/.test(t)) return { carrier: 'Andreani', codigo: t, soloNumeros: true };
+  const m = t.match(/^([A-Z0-9]{18})(?![A-Z0-9])/i);
+  return m ? { carrier: 'Correo', codigo: m[1].toUpperCase(), soloNumeros: /^\d+$/.test(t) } : null;
+}
+
+/** Reglas de la planilla más las etiquetas de transportista. */
 function apiInterpretar_(texto, sede, cfg, carrier) {
   const r = interpretar(texto, sede, cfg);
   if (r.evento !== 'Armado') return r;
-  // Etiqueta de Andreani o Correo que ninguna regla de Config reconoce: se registra con su transportista como canal.
-  // En la de Correo, además, los dígitos sueltos del código alfanumérico no son un número de pedido.
-  const etiqueta = carrier === 'Andreani' || carrier === 'Correo';
-  if (etiqueta && (r.canal === 'Sin identificar' || (carrier === 'Correo' && !/^\d+$/.test(texto)))) {
-    return { evento: 'Armado', estado: 'OK', canal: carrier, logistica: carrier, pedido: texto,
+  const et = apiTransportista_(texto);
+  // Una regla de Config tiene prioridad, salvo que haya tomado dígitos sueltos de un código con letras.
+  if (et && (r.canal === 'Sin identificar' || !et.soloNumeros)) {
+    return { evento: 'Armado', estado: 'OK', canal: et.carrier, logistica: et.carrier, pedido: et.codigo,
       tipo: 'N° de envío (etiqueta)', correlativo: false, detalle: 'Falta el número de orden' };
   }
   if (!r.logistica && carrier && carrier !== 'Sin identificar') r.logistica = carrier;
@@ -117,9 +127,9 @@ function apiRespuesta_(ev) {
 }
 
 /**
- * Corrección de una sola vez: pasa a Andreani o Correo las etiquetas que la app registró como "Sin identificar"
- * antes de que existiera esa regla. Se ejecuta a mano desde el editor: elegir "corregirEtiquetas" y tocar Ejecutar.
- * Volver a ejecutarla no cambia nada.
+ * Corrección de una sola vez: pasa a Andreani o Correo las etiquetas que la app registró con otro canal
+ * ("Sin identificar", o una orden tomada de los dígitos del QR de Correo) antes de que existiera esta regla.
+ * Se ejecuta a mano desde el editor: elegir "corregirEtiquetas" y tocar Ejecutar. Volver a ejecutarla no cambia nada.
  */
 function corregirEtiquetas() {
   const ss = SpreadsheetApp.getActive();
@@ -128,20 +138,21 @@ function corregirEtiquetas() {
   const hechos = [];
   try {
     const cola = leerEventos_(ss, 20000), t = ahora_();
-    const viejos = /^(No coincide con ningún canal|Etiqueta de correo)/;
+    const viejos = /^(No coincide con ningún canal|Etiqueta de correo|Número tomado de un código con más datos)/;
     cola.filas.forEach(function (ev, i) {
-      const carrier = ev.logistica;
-      if (ev.evento !== 'Armado' || ev.canal !== 'Sin identificar' || ev.estado !== 'Revisar' ||
-        (carrier !== 'Andreani' && carrier !== 'Correo') || ev.detalle.indexOf('App #') !== 0) return;
-      const pedido = ev.pedido.trim();
+      if (ev.evento !== 'Armado' || ['OK', 'Revisar'].indexOf(ev.estado) === -1 || ev.detalle.indexOf('App #') !== 0) return;
+      const et = apiTransportista_(ev.original);
+      if (!et || ev.canal === et.carrier || (ev.canal !== 'Sin identificar' && et.soloNumeros)) return;
+      const antes = ev.canal + (ev.canal === 'Sin identificar' ? '' : ' ' + ev.pedido);
       const dup = cola.filas.slice(0, i).filter(function (d) {
-        return d.evento === 'Armado' && d.canal === carrier && d.pedido.trim() === pedido && vigente_(d) && d.estado !== 'Duplicado';
+        return d.evento === 'Armado' && d.canal === et.carrier && d.pedido.trim() === et.codigo && vigente_(d) && d.estado !== 'Duplicado';
       })[0];
-      const detalles = ev.detalle.split(' | ').filter(function (x) { return !viejos.test(x); });
+      const detalles = ev.detalle.split(' | ').filter(function (x) { return !viejos.test(x) && x !== 'Falta el número de orden'; });
       detalles.push('Falta el número de orden');
-      detalles.push('Canal corregido a ' + carrier + ' el ' + fmt_(t, 'dd/MM HH:mm:ss'));
+      detalles.push('Canal corregido a ' + et.carrier + ' el ' + fmt_(t, 'dd/MM HH:mm:ss') + ' (antes: ' + antes + ')');
       if (dup) detalles.push('Ya registrado el ' + fmt_(dup.fecha, 'dd/MM HH:mm:ss') + ' en ' + dup.sede + ' por ' + dup.operario + ' (evento ' + dup.id + ')');
-      ev.canal = carrier; ev.tipo = 'N° de envío (etiqueta)'; ev.estado = dup ? 'Duplicado' : 'OK'; ev.detalle = detalles.join(' | ');
+      ev.canal = et.carrier; ev.logistica = et.carrier; ev.pedido = et.codigo; ev.tipo = 'N° de envío (etiqueta)';
+      ev.estado = dup ? 'Duplicado' : 'OK'; ev.detalle = detalles.join(' | ');
       cola.hoja.getRange(ev.filaHoja, 8, 1, 7).setValues([[ev.canal, ev.logistica, seguro_(ev.pedido), ev.tipo,
         seguro_(ev.original), ev.estado, seguro_(ev.detalle)]]);
       let enPuesto = false;
@@ -151,7 +162,7 @@ function corregirEtiquetas() {
         hp.getRange(f, 1, 1, 8).setBackground(dup ? COLOR.dup : ev.operario === SIN_OPERARIO ? COLOR.rev : COLOR.ok);
         enPuesto = true;
       }
-      hechos.push('evento ' + ev.id + ': ' + pedido + ' → ' + carrier + ' (' + ev.estado + (enPuesto ? '' : ', sin fila en el puesto') + ')');
+      hechos.push('evento ' + ev.id + ': ' + et.codigo + ' → ' + et.carrier + ' (' + ev.estado + ', antes ' + antes + (enPuesto ? '' : ', sin fila en el puesto') + ')');
     });
   } finally {
     try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
