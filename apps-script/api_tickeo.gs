@@ -105,7 +105,7 @@ function apiInterpretar_(texto, sede, cfg, carrier) {
   const etiqueta = carrier === 'Andreani' || carrier === 'Correo';
   if (etiqueta && (r.canal === 'Sin identificar' || (carrier === 'Correo' && !/^\d+$/.test(texto)))) {
     return { evento: 'Armado', estado: 'OK', canal: carrier, logistica: carrier, pedido: texto,
-      tipo: 'N° de envío (etiqueta)', correlativo: false, detalle: '' };
+      tipo: 'N° de envío (etiqueta)', correlativo: false, detalle: 'Falta el número de orden' };
   }
   if (!r.logistica && carrier && carrier !== 'Sin identificar') r.logistica = carrier;
   return r;
@@ -138,6 +138,7 @@ function corregirEtiquetas() {
         return d.evento === 'Armado' && d.canal === carrier && d.pedido.trim() === pedido && vigente_(d) && d.estado !== 'Duplicado';
       })[0];
       const detalles = ev.detalle.split(' | ').filter(function (x) { return !viejos.test(x); });
+      detalles.push('Falta el número de orden');
       detalles.push('Canal corregido a ' + carrier + ' el ' + fmt_(t, 'dd/MM HH:mm:ss'));
       if (dup) detalles.push('Ya registrado el ' + fmt_(dup.fecha, 'dd/MM HH:mm:ss') + ' en ' + dup.sede + ' por ' + dup.operario + ' (evento ' + dup.id + ')');
       ev.canal = carrier; ev.tipo = 'N° de envío (etiqueta)'; ev.estado = dup ? 'Duplicado' : 'OK'; ev.detalle = detalles.join(' | ');

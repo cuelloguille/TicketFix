@@ -46,7 +46,7 @@ function App() {
     if(!d.sheet){setMessageType('warn');setMessage(`Guardado: ${base}. Todavía no llegó a la planilla, se reintenta solo.`);return}
     const canal=d.sheet.canal?` · ${d.sheet.canal}`:'';
     const detalle=d.sheet.detalle.split(' | ').filter(x=>!/^(App #|Producto: )/.test(x)).join(' · ');
-    if(d.sheet.estado==='OK'){setMessageType('success');setMessage(`Registrado en ${d.sheet.sede}: ${base}${canal}`)}
+    if(d.sheet.estado==='OK'){setMessageType('success');setMessage(`Registrado en ${d.sheet.sede}: ${base}${canal}${detalle?` · ${detalle}`:''}`)}
     else{setMessageType(d.sheet.estado==='Duplicado'?'error':'warn');setMessage(`${d.sheet.estado.toUpperCase()}: ${base}${canal}. ${detalle}`)}
   }
   function sheetLabel(x){return x.sheetState||(x.sheet&&x.sheet.estado)||(x.sheetStatus==='rejected'?'Rechazado':x.sheetStatus==='pending'||x.sheet===null?'Pendiente':'')}
