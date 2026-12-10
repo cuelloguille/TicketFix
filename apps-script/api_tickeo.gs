@@ -115,3 +115,48 @@ function apiRespuesta_(ev) {
   return { ok: true, evento: { id: ev.id, estado: ev.estado, canal: ev.canal, logistica: ev.logistica,
     pedido: ev.pedido, operario: ev.operario, sede: ev.sede, detalle: ev.detalle } };
 }
+
+/**
+ * Corrección de una sola vez: pasa a Andreani o Correo las etiquetas que la app registró como "Sin identificar"
+ * antes de que existiera esa regla. Se ejecuta a mano desde el editor: elegir "corregirEtiquetas" y tocar Ejecutar.
+ * Volver a ejecutarla no cambia nada.
+ */
+function corregirEtiquetas() {
+  const ss = SpreadsheetApp.getActive();
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(25000);
+  const hechos = [];
+  try {
+    const cola = leerEventos_(ss, 20000), t = ahora_();
+    const viejos = /^(No coincide con ningún canal|Etiqueta de correo)/;
+    cola.filas.forEach(function (ev, i) {
+      const carrier = ev.logistica;
+      if (ev.evento !== 'Armado' || ev.canal !== 'Sin identificar' || ev.estado !== 'Revisar' ||
+        (carrier !== 'Andreani' && carrier !== 'Correo') || ev.detalle.indexOf('App #') !== 0) return;
+      const pedido = ev.pedido.trim();
+      const dup = cola.filas.slice(0, i).filter(function (d) {
+        return d.evento === 'Armado' && d.canal === carrier && d.pedido.trim() === pedido && vigente_(d) && d.estado !== 'Duplicado';
+      })[0];
+      const detalles = ev.detalle.split(' | ').filter(function (x) { return !viejos.test(x); });
+      detalles.push('Canal corregido a ' + carrier + ' el ' + fmt_(t, 'dd/MM HH:mm:ss'));
+      if (dup) detalles.push('Ya registrado el ' + fmt_(dup.fecha, 'dd/MM HH:mm:ss') + ' en ' + dup.sede + ' por ' + dup.operario + ' (evento ' + dup.id + ')');
+      ev.canal = carrier; ev.tipo = 'N° de envío (etiqueta)'; ev.estado = dup ? 'Duplicado' : 'OK'; ev.detalle = detalles.join(' | ');
+      cola.hoja.getRange(ev.filaHoja, 8, 1, 7).setValues([[ev.canal, ev.logistica, seguro_(ev.pedido), ev.tipo,
+        seguro_(ev.original), ev.estado, seguro_(ev.detalle)]]);
+      let enPuesto = false;
+      const hp = ss.getSheetByName(ev.puesto), f = Number(ev.filaPuesto);
+      if (hp && f >= FILA_DATOS_PUESTO && Number(hp.getRange(f, 8).getValue()) === ev.id) {
+        hp.getRange(f, 4, 1, 4).setValues([[ev.canal, seguro_(ev.pedido), ev.estado.toUpperCase(), seguro_(ev.detalle)]]);
+        hp.getRange(f, 1, 1, 8).setBackground(dup ? COLOR.dup : ev.operario === SIN_OPERARIO ? COLOR.rev : COLOR.ok);
+        enPuesto = true;
+      }
+      hechos.push('evento ' + ev.id + ': ' + pedido + ' → ' + carrier + ' (' + ev.estado + (enPuesto ? '' : ', sin fila en el puesto') + ')');
+    });
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  try { actualizarPanel(); } catch (err) { /* el panel se actualiza solo cada 15 minutos */ }
+  const texto = hechos.length ? 'Corregidos ' + hechos.length + ':\n' + hechos.join('\n') : 'No había etiquetas para corregir.';
+  Logger.log(texto);
+  return texto;
+}
