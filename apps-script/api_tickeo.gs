@@ -99,10 +99,13 @@ function apiScan_(d) {
 /** Reglas de la planilla más el transportista que detecta la app. */
 function apiInterpretar_(texto, sede, cfg, carrier) {
   const r = interpretar(texto, sede, cfg);
-  // En una etiqueta alfanumérica de Correo los dígitos sueltos no son un número de pedido.
-  if (carrier === 'Correo' && r.evento === 'Armado' && !/^\d+$/.test(texto)) {
-    r.estado = 'Revisar'; r.canal = 'Sin identificar'; r.logistica = ''; r.pedido = texto; r.tipo = ''; r.correlativo = false;
-    r.detalle = 'Etiqueta de correo: no contiene el número de pedido';
+  if (r.evento !== 'Armado') return r;
+  // Etiqueta de Andreani o Correo que ninguna regla de Config reconoce: se registra con su transportista como canal.
+  // En la de Correo, además, los dígitos sueltos del código alfanumérico no son un número de pedido.
+  const etiqueta = carrier === 'Andreani' || carrier === 'Correo';
+  if (etiqueta && (r.canal === 'Sin identificar' || (carrier === 'Correo' && !/^\d+$/.test(texto)))) {
+    return { evento: 'Armado', estado: 'OK', canal: carrier, logistica: carrier, pedido: texto,
+      tipo: 'N° de envío (etiqueta)', correlativo: false, detalle: '' };
   }
   if (!r.logistica && carrier && carrier !== 'Sin identificar') r.logistica = carrier;
   return r;
