@@ -105,23 +105,31 @@ app.post('/api/scans', auth, async (req, res) => {
     const barcode = String(req.body.barcode || '').trim();
     const branch = String(req.body.branch || '').trim();
     if (!barcode) return res.status(400).json({ error: 'No se recibió un código de barras.' });
-    if (!(await sheets.branches()).includes(branch)) return res.status(400).json({ error: 'Elegí la sucursal antes de escanear.' });
+
+    // Las tres lecturas no dependen entre sí: van juntas en lugar de una detrás de otra.
+    // Las validaciones se siguen revisando en el mismo orden de antes.
+    // La consulta de duplicados usa un rango de fechas (equivale a DATE(scanned_at)=DATE(NOW())) para aprovechar idx_scanned_at.
+    const [branchList, [duplicate], [products]] = await Promise.all([
+      sheets.branches(),
+      db.execute(
+        "SELECT id FROM scans WHERE barcode=? AND scanned_at>=CURDATE() AND scanned_at<CURDATE()+INTERVAL 1 DAY AND COALESCE(sheet_status,'')<>'rejected' LIMIT 1",
+        [barcode]
+      ),
+      db.execute('SELECT name FROM products WHERE barcode=?', [barcode])
+    ]);
+    if (!branchList.includes(branch)) return res.status(400).json({ error: 'Elegí la sucursal antes de escanear.' });
     if (/^[A-Z]{1,4}\d{1,4}$/.test(barcode.toUpperCase().replace(/[^A-Z0-9]/g, ''))) {
       return res.status(400).json({ error: 'Eso es una credencial. El operario es el usuario que inició sesión.' });
     }
-
-    const [duplicate] = await db.execute(
-      "SELECT id FROM scans WHERE barcode=? AND DATE(scanned_at)=DATE(NOW()) AND COALESCE(sheet_status,'')<>'rejected' LIMIT 1",
-      [barcode]
-    );
     if (duplicate.length) {
       return res.status(409).json({ error: 'Pedido ya ticado.', duplicate: true, barcode });
     }
 
-    const [products] = await db.execute('SELECT name FROM products WHERE barcode=?', [barcode]);
     const productName = products[0]?.name || null;
     const [result] = await db.execute("INSERT INTO scans (user_id,barcode,product_name,scanned_at,branch,sheet_status) VALUES (?,?,?,NOW(),?,'pending')", [req.user.id, barcode, productName, branch]);
-    const [saved] = await db.execute(`SELECT DATE_FORMAT(scanned_at,'%Y-%m-%d %H:%i:%s') AS scanned_at FROM scans WHERE id=?`, [result.insertId]);
+    // La fecha guardada se lee mientras se espera a la planilla, no antes.
+    const savedQuery = db.execute(`SELECT DATE_FORMAT(scanned_at,'%Y-%m-%d %H:%i:%s') AS scanned_at FROM scans WHERE id=?`, [result.insertId]);
+    savedQuery.catch(() => {}); // el error se atiende más abajo, en el await
 
     // Se espera a la planilla unos segundos para mostrar su resultado; si tarda más, sigue en segundo plano.
     let sheet = null;
@@ -134,6 +142,7 @@ app.post('/api/scans', auth, async (req, res) => {
     } catch (e) {
       if (e.code === 'CREDENCIAL') return res.status(400).json({ error: e.message });
     } finally { clearTimeout(timer); }
+    const [saved] = await savedQuery;
     res.status(201).json({ id: result.insertId, barcode, productName, branch, worker: req.user.name, scannedAt: saved[0].scanned_at, sheet });
   } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo guardar el escaneo.' }); }
 });
@@ -171,6 +180,7 @@ app.post('/api/products', auth, admin, async (req, res) => {
 });
 migrate().then(() => {
   app.listen(PORT, '0.0.0.0', () => console.log(`Control de Armado escuchando en http://0.0.0.0:${PORT}`));
+  sheets.branches(); // deja las sucursales cargadas antes del primer escaneo
   retryPending();
   setInterval(retryPending, 60000);
 }).catch(e => { console.error('No se pudo preparar la base:', e.message); process.exit(1); });
